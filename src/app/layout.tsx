@@ -18,7 +18,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className={`${spaceGrotesk.variable} w-svw h-dvh`}>
+      <body className={`${spaceGrotesk.variable} w-svw min-h-dvh`}>
         <ClerkProvider>{children}</ClerkProvider>
       </body>
     </html>

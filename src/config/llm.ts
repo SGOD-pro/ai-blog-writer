@@ -6,7 +6,6 @@ interface LLMConfig {
   maxTokens?: number;
   callbacks?: any[];
   provider: "nvidia" | "openrouter";
-  reasoning?: "low" | "medium" | "high";
 }
 export class ChatOpenRouter extends ChatOpenAI {
   constructor({
@@ -16,7 +15,6 @@ export class ChatOpenRouter extends ChatOpenAI {
     maxTokens = 5005,
     callbacks,
     provider = "openrouter",
-    reasoning = "medium",
   }: LLMConfig) {
     const key =
       provider === "openrouter"

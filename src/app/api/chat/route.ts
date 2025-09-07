@@ -1,13 +1,13 @@
 // src/app/api/chat/route.ts
 import { NextRequest, NextResponse } from "next/server";
-import { Annotation, StateGraph } from "@langchain/langgraph";
+import { Annotation, MemorySaver, StateGraph } from "@langchain/langgraph";
 import { ChatOpenRouter } from "@/config/llm";
 import {
   SystemMessage,
   HumanMessage,
   AIMessage,
 } from "@langchain/core/messages";
-import { TavilySearch } from "@langchain/tavily";
+import { TavilyBaseSearchResponse, TavilySearch } from "@langchain/tavily";
 import { QdrantVectorStore } from "@langchain/qdrant";
 import { qdrantClient } from "@/config/Quadrent";
 import { NvidiaEmbeddings } from "@/utlis/nvidia";
@@ -15,7 +15,47 @@ import { RecursiveCharacterTextSplitter } from "langchain/text_splitter";
 import { tool } from "@langchain/core/tools";
 import { ToolNode } from "@langchain/langgraph/prebuilt";
 import { ConsoleCallbackHandler } from "@langchain/core/tracers/console";
+import {
+  draftNodeLLM,
+  finalPolishLLM,
+  planPromptLLM,
+  reviewNodeLLM,
+  reviseLLM,
+  underStandPromptLLM,
+} from "@/ai/models";
+import {
+  BaseCallbackHandler,
+  NewTokenIndices,
+} from "@langchain/core/callbacks/base";
+class StreamCallback extends BaseCallbackHandler {
+  name = "StreamCallback";
+  private controller: ReadableStreamDefaultController<Uint8Array>;
+  private encoder = new TextEncoder();
 
+  constructor(controller: ReadableStreamDefaultController<Uint8Array>) {
+    super();
+    this.controller = controller;
+  }
+
+  async handleLLMNewToken(
+    token: string,
+    _idx?: NewTokenIndices,
+    _runId?: string
+  ) {
+    this.controller.enqueue(
+      this.encoder.encode(JSON.stringify({ type: "final", data: token }) + "\n")
+    );
+  }
+
+  async handleLLMEnd() {
+    this.controller.close();
+  }
+
+  async handleLLMError(e: Error) {
+    this.controller.enqueue(this.encoder.encode(`[Error: ${e.message}]`));
+    this.controller.close();
+  }
+}
 // ---------- Utils ----------
 function cleanJson<T = any>(raw: string): T | null {
   try {
@@ -68,7 +108,7 @@ const vectorStore = await QdrantVectorStore.fromExistingCollection(embedder, {
   collectionName: "blog_chunks_v1",
 });
 const splitter = new RecursiveCharacterTextSplitter({
-  chunkSize: 600,
+  chunkSize: 700,
   chunkOverlap: 120,
 });
 
@@ -88,6 +128,7 @@ const StateAnnotation = Annotation.Root({
 type MyState = typeof StateAnnotation.State;
 
 async function searchQdrant(query: string, k = 4): Promise<string> {
+  console.log("🔍 Searching Qdrant for:", query);
   const hits = await vectorStore.similaritySearch(query, k);
   return hits.map((h) => h.pageContent).join("\n\n");
 }
@@ -106,13 +147,11 @@ async function underStandPrompt(state: MyState) {
   console.log("🟢 Running node: underStandPrompt");
   console.time("⏱️ underStandPrompt");
   const date = new Date();
-  const llm = new ChatOpenRouter({
-    provider: "nvidia",
-    model: "openai/gpt-oss-20b",
-  });
-  const res = await llm.invoke([
+
+  const res = await underStandPromptLLM.invoke([
     new SystemMessage(
-      `Extract topic, tone, audience, goal, keywords as JSON.Curent date:${date.getFullYear()}-${date.getMonth()}-${date.getDate()}. If the topic is inclues time related information (eg. Taxes that change yearly, new researches that inovating daily), so make the topic,goal,keywords acording to it. Return JSON only with the schema:
+      `You will reply with ONLY valid JSON that EXACTLY matches the schema below. No explanations, no backticks, no extra text.\n\n 
+       Extract topic, tone, audience, goal, keywords as JSON.Curent date:${date.getFullYear()}-${date.getMonth()}-${date.getDate()}. If the topic is inclues time related information (eg. Taxes that change yearly, new researches that inovating daily), so make the topic,goal,keywords acording to it. Return JSON only with the schema:
       {
         topic: string;
         tone: string;
@@ -124,7 +163,7 @@ async function underStandPrompt(state: MyState) {
     ),
     new HumanMessage(state.userMessage),
   ]);
-
+  console.log(res.content);
   const parsed = cleanJson<ContentInfo>(res.content as string);
   if (!parsed) throw new Error("Failed to parse content JSON");
 
@@ -138,13 +177,10 @@ async function planPrompt(state: MyState) {
   console.time("⏱️ planPrompt");
   const date = new Date();
 
-  const llm = new ChatOpenRouter({
-    provider: "nvidia",
-    model: "meta/llama-3.3-70b-instruct",
-  });
   const messages = [
     new SystemMessage(
-      `You are a blog planner.Create a blog plan as JSON: {title, outline: string[], queries: string[]},Curent date: ${date.getFullYear()}-${date.getMonth()}-${date.getDate()}. If the topic is inclues time related information (eg. Taxes that change yearly, new researches that inovating daily). inclues time also and make the pland acording to it.Return JSON only with the schema:
+      `You will reply with ONLY valid JSON that EXACTLY matches the schema below. No explanations, no backticks, no extra text.\n\n 
+      You are a blog planner.Create a blog plan as JSON: {title, outline: string[], queries: string[]},Curent date: ${date.getFullYear()}-${date.getMonth()}-${date.getDate()}. If the topic is inclues time related information (eg. Taxes that change yearly, new researches that inovating daily). inclues time also and make the pland acording to it.Return JSON only with the schema:
       {
       title: string;
       outline: string[];
@@ -153,25 +189,7 @@ async function planPrompt(state: MyState) {
     ),
     new HumanMessage(JSON.stringify(state.content)),
   ];
-  if (
-    state.review?.needsRevision &&
-    (state.review.missingPoints || []).length > 0 &&
-    !state.processedMissing
-  ) {
-    messages.push(
-      new AIMessage(
-        `After review writing and reviewer feedback, Noted reviewer's missing points: ${state.review.missingPoints.join(
-          ", "
-        )}, Reviewer's recommendations: ${
-          state.review.recommendations
-        }, engagement: ${state.review.engagement}, flow: ${state.review.flow}.`
-      )
-    );
-    messages.push(
-      new HumanMessage("Incorporate these missing points into the blog plan.")
-    );
-  }
-  const res = await llm.invoke(messages);
+  const res = await planPromptLLM.invoke(messages);
 
   const parsed = cleanJson<PlanInfo>(res.content as string);
   if (!parsed) throw new Error("Failed to parse plan JSON");
@@ -184,9 +202,8 @@ async function planPrompt(state: MyState) {
 async function researchNode(state: MyState) {
   console.log("🟢 Running node: researchNode");
   console.time("⏱️ researchNode");
-  const baseQueries = state.plan?.queries || [];
-  const pages: ResearchPage[] = [];
 
+  const baseQueries = state.plan?.queries || [];
   const missingQueries = state.review?.missingPoints || [];
   const shouldUseMissing = missingQueries.length > 0 && !state.processedMissing;
 
@@ -194,66 +211,79 @@ async function researchNode(state: MyState) {
     ? [...baseQueries, ...missingQueries]
     : baseQueries;
 
-  for (const q of queries) {
-    try {
-      const res: any = await tavily.invoke({ query: q });
-      const results = Array.isArray(res) ? res : res?.results;
-      if (Array.isArray(results)) {
-        for (const r of results) {
-          if (r?.text && typeof r.text === "string") {
-            pages.push({
-              title: r.title || "Untitled",
-              url: r.url || "",
-              text: r.text,
-            });
-          }
-        }
+  const result = await Promise.all(
+    queries.map(async (q) => {
+      try {
+        const res: TavilyBaseSearchResponse = await tavily.invoke({ query: q });
+        const parsedResults = res.results || [];
+
+        const pageResult = parsedResults.map((r) => ({
+          title: r.title || "Untitled",
+          url: r.url || "",
+          text: r.content,
+        }));
+        const llmResponse = await reviewNodeLLM.invoke([
+          new SystemMessage(
+            `You are a text summarizer.Summarize texts for creating blog post along with title, content,url's. Return only the summarized text only.`
+          ),
+          new HumanMessage(
+            `The query is: ${q}\n\n 
+              ${res.answer ? "Ans of the query: " + res.answer : ""}
+              \n\n
+              Some query results:
+              \n${JSON.stringify(pageResult, null, 2)}\n\n`
+          ),
+        ]);
+        const metadatas = pageResult.map((p) => ({
+          source: p.url || "",
+          title: p.title || "Untitled",
+        }));
+        return { content: llmResponse.content.toString(), metadatas };
+      } catch (err) {
+        console.error("❌ Tavily error for query:", q, err);
+        return null;
       }
-    } catch (err) {
-      console.error("Tavily error for query:", q, err);
-      throw new Error(`Tavily search failed: ${err}`);
-    }
+    })
+  );
+  const filteredResults = result.filter((r) => r !== null);
+  for (const r of filteredResults) {
+    if (!r) continue;
+    const docs = await splitter.createDocuments(
+      [r.content], // single summary
+      r.metadatas // keep title + url
+    );
+    await vectorStore.addDocuments(docs);
   }
-
-  const texts = pages.map((p) => p.text).filter(Boolean);
-  const metadatas = pages.map((p) => ({ source: p.url || "" }));
-
-  let docs: any[] = [];
-  if (texts.length > 0) {
-    docs = await splitter.createDocuments(texts, metadatas);
-    if (docs.length > 0) {
-      await vectorStore.addDocuments(docs);
-    }
-  }
-
-  // mark we processed missing (so next time we won't fetch them again)
-  const processedMissing = shouldUseMissing
-    ? true
-    : state.processedMissing || false;
-
-  console.timeEnd("⏱️ researchNode");
   console.log("✅ End node: researchNode");
-  return { researchData: pages, chunks: docs, processedMissing };
+  console.timeEnd("⏱️ researchNode");
 }
 
 async function draftNode(state: MyState) {
   console.log("🟢 Running node: draftNode");
   console.time("⏱️ draftNode");
 
-  const llm = new ChatOpenRouter({
-    provider: "nvidia",
-    model: "moonshotai/kimi-k2-instruct",
-  }).bindTools([searchTool]);
+  const llm = draftNodeLLM.bindTools([searchTool]);
+
+  const data = {
+    title: state.plan.title,
+    outline: state.plan.outline,
+    queries: state.plan.queries,
+    tone: state.content.tone,
+    audiance: state.content.audience,
+  };
+
   const res = await llm.invoke([
     new SystemMessage(`detailed thinking off.\n\n`),
     new SystemMessage(
-      `You are writing a blog based on the following plan.
+      `You are a blog writer.
+      You are writing a blog based on the following json data.
        You must structure the blog according to the "outline".
        For each section in the outline, write a clear and engaging explanation.
-       You may call the tool "searchQdrant" whenever you need supporting evidence.
+       Call the tool "searchQdrant" for any supporting evidence and write the blog.
+       "searchQdrant" contains results from a vector store of relevant given queries from the json data.
        Return only the draft blog text, not JSON.`
     ),
-    new HumanMessage(`Plan:\n${JSON.stringify(state.plan, null, 2)}`),
+    new HumanMessage(`Data:\n${JSON.stringify(data, null, 2)}`),
   ]);
   if (!res.content) throw new Error("No draft generated");
   console.timeEnd("⏱️ draftNode");
@@ -267,18 +297,20 @@ async function reviewNode(state: MyState) {
   const draft = state.draft || "";
   if (!draft) throw new Error("No draft available for review");
 
-  const llm = new ChatOpenRouter({
-    provider: "nvidia",
-    model: "meta/llama-3.3-70b-instruct",
-  });
-
   const system = new SystemMessage(
-    `You are a professional blog editor. Review the provided draft for:
+    `
+    You will reply with ONLY valid JSON that EXACTLY matches the schema below. No explanations, no backticks, no extra text.\n\n 
+    You are a professional blog editor. Review the provided draft for:
 - Flow & structure: does it follow the plan? is the sequence smooth?
 - Audience fit: is it appropriate for the intended audience?
+- Goal alignment: does it meet the stated goal?
+- Tone & style: is it consistent and suitable?
+- SEO: are keywords well integrated without keyword stuffing?
 - Completeness: what is missing? (list specific topics / keywords)
 - Engagement: is it compelling and easy to read?
-Return JSON only with the schema:
+
+
+Return review as JSON only with the schema:
 {
   "score": number (0-100),
   "needsRevision": boolean,
@@ -286,13 +318,17 @@ Return JSON only with the schema:
   "engagement": string,
   "missingPoints": string[], // short phrases or keywords that need more info
   "recommendations": string
-}`
+} 
+  Strictly return json only.`
   );
 
-  const human = new HumanMessage(draft);
+  const human = new HumanMessage(`DRAFT:\n${draft}\n
+      \nTitle: ${state.plan.title}
+      \nOutline:\n${JSON.stringify(state.plan.outline, null, 2)}
+      \nContent Info:\n${JSON.stringify(state.content, null, 2)}
+    `);
 
-  const res = await llm.invoke([system, human]);
-  
+  const res = await reviewNodeLLM.invoke([system, human]);
   const parsed = cleanJson<{
     score: number;
     needsRevision: boolean;
@@ -300,8 +336,7 @@ Return JSON only with the schema:
     engagement: string;
     missingPoints: string[];
     recommendations: string;
-  }>(String(res.content || res.text || ""));
-
+  }>(String(res.content || ""));
   const fallback = {
     score: 50,
     needsRevision: true,
@@ -321,21 +356,16 @@ Return JSON only with the schema:
     missingPoints: finalParsed.missingPoints || [],
     recommendations: finalParsed.recommendations,
   };
-  console.log(review);
-  console.timeEnd("⏱️ reviewNode");
   console.log("✅ End node: reviewNode");
+  console.timeEnd("⏱️ reviewNode");
   return { review };
 }
 
 async function reviseNode(state: MyState) {
   console.log("🟢 Running node: reviseNode");
   console.time("⏱️ reviseNode");
-  const llm = new ChatOpenRouter({
-    provider: "nvidia",
-    model: "nvidia/llama-3.1-nemotron-nano-8b-v1",
-  });
+  const llm = draftNodeLLM.bindTools([searchTool]);
 
-  // Gather additional evidence from the vector store using both plan title and missing points
   const evidenceQueries = [state.plan?.title || ""].concat(
     state.review?.missingPoints || []
   );
@@ -347,11 +377,9 @@ async function reviseNode(state: MyState) {
   }
   const evidenceCombined = gatheredEvidenceParts.join("\n\n");
 
-  // If there was a lot of new evidence, ask the LLM to rewrite comparing old draft and new evidence,
-  // and to follow review.recommendations.
   const system = new SystemMessage(
-    `You are a senior editor. Re-write the existing draft to incorporate new evidence and address reviewer recommendations.Chek for seo,readability, external links, structure, etc.
-If reviewer recommended structural changes, apply them. Keep the overall plan structure (outline) but improve clarity, accuracy, and flow.`
+    `You are a senior blog editor. Re-write the existing draft to incorporate new evidence and address reviewer recommendations.Check for seo,readability, external links, structure, etc.
+    If reviewer recommended structural changes, apply them. Keep the overall plan structure (outline) but improve clarity, accuracy, and flow.You may call the tool "searchQdrant" whenever you need supporting evidence.`
   );
 
   const human = new HumanMessage(
@@ -369,11 +397,8 @@ If reviewer recommended structural changes, apply them. Keep the overall plan st
 async function finalPolishNode(state: MyState) {
   console.log("🟢 Running node: finalPolishNode");
   console.time("⏱️ finalPolishNode");
-  const llm = new ChatOpenRouter({
-    provider: "nvidia",
-    model: "meta/llama-3.2-1b-instruct",
-  });
-  const res = await llm.invoke([
+
+  const res = await finalPolishLLM.invoke([
     new SystemMessage(
       "Polish into final blog with title & meta description, headings,redirection links etc."
     ),
@@ -393,6 +418,7 @@ export async function POST(req: NextRequest) {
     if (!userInput)
       return NextResponse.json({ error: "No input" }, { status: 400 });
 
+    // --- Build graph WITHOUT finalPolishNode to avoid double-run of polish ---
     const graph = new StateGraph(StateAnnotation)
       .addNode("underStandPrompt", underStandPrompt)
       .addNode("planPrompt", planPrompt)
@@ -400,7 +426,7 @@ export async function POST(req: NextRequest) {
       .addNode("draftNode", draftNode)
       .addNode("reviewNode", reviewNode)
       .addNode("reviseNode", reviseNode)
-      .addNode("finalPolishNode", finalPolishNode)
+      // no finalPolishNode here — we'll polish outside the graph (streamed)
       .addEdge("__start__", "underStandPrompt")
       .addEdge("underStandPrompt", "planPrompt")
       .addEdge("planPrompt", "researchNode")
@@ -408,42 +434,100 @@ export async function POST(req: NextRequest) {
       .addEdge("draftNode", "reviewNode")
       .addConditionalEdges("reviewNode", (state: MyState) => {
         const rev = state.review;
-        if (
-          rev?.needsRevision &&
-          (rev.missingPoints || []).length > 0 &&
-          !state.processedMissing
-        ) {
-          return "planPrompt";
+        if (rev && rev.needsRevision && rev.score < 90) {
+          return "reviseNode";
         }
-        return "reviseNode";
+        return "__end__"; // end graph if no revise needed
       })
-      //  .addEdge("reviewNode", "reviseNode")
-      .addEdge("reviseNode", "finalPolishNode")
-      .addEdge("finalPolishNode", "__end__")
+      .addEdge("reviseNode", "__end__")
       .compile();
-    const handeler = new ConsoleCallbackHandler();
-    //     let finalResult;
-    //     for await (const state of graph.streamEvents(
-    //       { userMessage: userInput },
-    //       { version: "v2" }
-    //     )) {
-    //       if (state.event === "onStart" && state.name) {
-    //         console.log(`🚀 Node started: ${state.name}`);
-    //       }
 
-    //       if (state.event === "onEnd" && state.name) {
-    //         console.log(`✅ Node finished: ${state.name}`);
-    //       }
+    const stream = new ReadableStream({
+      async start(controller) {
+        const encoder = new TextEncoder();
 
-    //       if (state.event === "onEnd" && state.name === "graph") {
-    //         // The final output comes from the "graph" node
-    //         finalResult = state.data.output;
-    //       }
-    //     }
-    const result = await graph.invoke({ userMessage: userInput });
-    return NextResponse.json({ success: true, result: result });
+        try {
+          // Step 1: Run the graph and stream node events
+          const events = graph.streamEvents(
+            { userMessage: userInput },
+            { version: "v2" }
+          );
+          let finalState: MyState | null = null;
+
+          for await (const ev of events) {
+            if (ev.event === "on_chain_start" && ev.metadata?.langgraph_node) {
+              controller.enqueue(
+                encoder.encode(
+                  JSON.stringify({
+                    type: "node:start",
+                    node: ev.metadata.langgraph_node,
+                  }) + "\n"
+                )
+              );
+            }
+
+            if (ev.event === "on_chain_end" && ev.metadata?.langgraph_node) {
+              controller.enqueue(
+                encoder.encode(
+                  JSON.stringify({
+                    type: "node:end",
+                    node: ev.metadata.langgraph_node,
+                  }) + "\n"
+                )
+              );
+              if (
+                ev.metadata.langgraph_node === "reviseNode" ||
+                ev.metadata.langgraph_node === "reviewNode"
+              ) {
+                finalState = ev.data?.output as MyState;
+              }
+            }
+          }
+
+          // Step 2: Outside the graph, stream final polish
+          if (finalState) {
+            const finalPolishLLM = new ChatOpenRouter({
+              provider: "nvidia",
+              model: "openai/gpt-oss-120b",
+              temperature: 0.3,
+              streaming: true,
+              callbacks: [new StreamCallback(controller)],
+            });
+
+            await finalPolishLLM.invoke([
+              new SystemMessage(
+                "Polish into final blog with title, meta description, headings, links, etc.Also check the spelling filter unwanted html elements.Return the full blog with good text."
+              ),
+              new HumanMessage(finalState.revised || finalState.draft),
+            ]);
+
+            controller.enqueue(
+              encoder.encode(JSON.stringify({ type: "final:end" }) + "\n")
+            );
+          }
+
+          controller.close();
+        } catch (err: any) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              JSON.stringify({ type: "error", message: err.message }) + "\n"
+            )
+          );
+          controller.close();
+        }
+      },
+    });
+
+    return new NextResponse(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "Transfer-Encoding": "chunked",
+      },
+    });
   } catch (error) {
-    console.log(error);
+    console.error("POST handler error:", error);
     return NextResponse.json(
       { error: (error as Error).message },
       { status: 500 }
