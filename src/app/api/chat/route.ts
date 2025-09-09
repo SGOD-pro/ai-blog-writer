@@ -1,6 +1,6 @@
 // src/app/api/chat/route.ts
 import { NextRequest, NextResponse } from "next/server";
-import { Annotation, MemorySaver, StateGraph } from "@langchain/langgraph";
+import { Annotation, StateGraph } from "@langchain/langgraph";
 import { ChatOpenRouter } from "@/config/llm";
 import {
   SystemMessage,
@@ -13,14 +13,12 @@ import { qdrantClient } from "@/config/Quadrent";
 import { NvidiaEmbeddings } from "@/utlis/nvidia";
 import { RecursiveCharacterTextSplitter } from "langchain/text_splitter";
 import { tool } from "@langchain/core/tools";
-import { ToolNode } from "@langchain/langgraph/prebuilt";
-import { ConsoleCallbackHandler } from "@langchain/core/tracers/console";
+
 import {
   draftNodeLLM,
   finalPolishLLM,
   planPromptLLM,
   reviewNodeLLM,
-  reviseLLM,
   underStandPromptLLM,
 } from "@/ai/models";
 import {
@@ -488,19 +486,24 @@ export async function POST(req: NextRequest) {
           if (finalState) {
             const finalPolishLLM = new ChatOpenRouter({
               provider: "nvidia",
-              model: "openai/gpt-oss-120b",
-              temperature: 0.3,
+              model: "meta/llama-3.2-3b-instruct",
+              temperature: 0.4,
               streaming: true,
               callbacks: [new StreamCallback(controller)],
             });
-
-            await finalPolishLLM.invoke([
-              new SystemMessage(
-                "Polish into final blog with title, meta description, headings, links, etc.Also check the spelling filter unwanted html elements.Return the full blog with good text."
-              ),
-              new HumanMessage(finalState.revised || finalState.draft),
-            ]);
-
+            // try {
+              console.log("Final polish start");
+              await finalPolishLLM.invoke([
+                new SystemMessage(
+                  "Polish into final blog with title, meta description, headings, links, etc.Also check the spelling filter unwanted html elements.Return the full blog with good text.No extra spaces in first and last give me proper response."
+                ),
+                new HumanMessage(finalState.revised || finalState.draft),
+                // new HumanMessage("Ai in space science"),
+              ]);
+              console.log("Final polish complete");
+            // } catch (error) {
+            //   throw error;
+            // }
             controller.enqueue(
               encoder.encode(JSON.stringify({ type: "final:end" }) + "\n")
             );

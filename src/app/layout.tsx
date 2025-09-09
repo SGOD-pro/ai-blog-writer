@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Geist, Geist_Mono, Space_Grotesk } from "next/font/google";
 import "./globals.css";
 import { ClerkProvider } from "@clerk/nextjs";
+import Navbar from "@/components/Navbar";
 const spaceGrotesk = Space_Grotesk({
   variable: "--font-space-grotesk",
   subsets: ["latin"],
@@ -18,8 +19,11 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className={`${spaceGrotesk.variable} w-svw min-h-dvh`}>
-        <ClerkProvider>{children}</ClerkProvider>
+      <body className={`${spaceGrotesk.variable} bg-background min-h-dvh`}>
+        <ClerkProvider>
+          <Navbar/>
+          {children}
+          </ClerkProvider>
       </body>
     </html>
   );
